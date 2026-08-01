@@ -17,6 +17,11 @@ var (
 
 	FRAGMENT_SIZE_MB = 1.0
 
+	// GROUP_SIZE: number of satellites per group (orbital plane).
+	// Satellites are partitioned into contiguous ID blocks of this size,
+	// e.g. IDs 1..16 -> group 0, IDs 17..32 -> group 1, ...
+	GROUP_SIZE = 16
+
 	NUM_NODES          = N - 1
 	SATELLITE_IDS      = make([]int, NUM_NODES-1)
 	TransmissionDelays = make([][]float64, N)
@@ -24,6 +29,15 @@ var (
 
 func F() int {
 	return f / 10
+}
+
+// GroupOf returns the group index of a satellite ID.
+// The base station (ID 0) does not belong to any group and returns -1.
+func GroupOf(id int) int {
+	if id <= 0 {
+		return -1
+	}
+	return (id - 1) / GROUP_SIZE
 }
 
 func LoadDynamicTopologyFromFile(filePath string, numNodes int) []*model.SatelliteNode {
