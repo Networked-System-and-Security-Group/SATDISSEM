@@ -1,61 +1,52 @@
 package main
 
 import (
+	"flag"
 	"fmt"
+	"math"
+	"os"
+
 	"sate/algorithms"
-
-	"time"
-
 	"sate/globals"
-	"sate/model"
 )
-
-var (
-	NUM_SATELLITES   = globals.N - 1
-	NUM_FRAGMENTS    = globals.F()
-	FRAGMENT_SIZE_MB = globals.FRAGMENT_SIZE_MB
-)
-
-func PrintDynamicTopology(nodes []*model.SatelliteNode) {
-	fmt.Println("📡 Dynamic connection topology time windows:")
-	for _, node := range nodes {
-		for neighborID, intervals := range node.DynamicNeighbors {
-			// To avoid duplicate printing of bidirectional relationships, only print the pair with smaller ID
-			if node.ID < neighborID {
-				fmt.Printf("Node %d <-> Node %d:\n", node.ID, neighborID)
-				for _, iv := range intervals {
-					fmt.Printf("  [%.2f, %.2f) seconds\n", iv.Start, iv.End)
-				}
-			}
-		}
-	}
-}
 
 func main() {
-	totalNodes := NUM_SATELLITES + 1
-	topologyFile := "intervals384.json"
-	// topologyFile := "intervals576.json"
-	// topologyFile := "intervals768.json"
-	// topologyFile := "intervals1024.json"
-	// topologyFile := "intervals1536.json"
-
-	nodes := globals.LoadDynamicTopologyFromFile(topologyFile, totalNodes)
-	for i := 0; i < NUM_FRAGMENTS; i++ {
-		nodes[0].Fragments[i] = struct{}{}
+	config := algorithms.DefaultConfig()
+	topologyFile := flag.String("topology", "intervals384.json", "path to the contact schedule JSON")
+	satelliteCount := flag.Int("satellites", 0, "number of satellites (0 infers the count from the largest node ID)")
+	flag.IntVar(&config.ChunkCount, "chunks", config.ChunkCount, "number of file chunks")
+	flag.Float64Var(&config.ChunkSizeMB, "chunk-size-mb", config.ChunkSizeMB, "size of one chunk in MB")
+	flag.Float64Var(&config.StableThreshold, "stable-threshold", config.StableThreshold, "minimum stable ISL duration in seconds")
+	flag.Float64Var(&config.StateInterval, "state-interval", config.StateInterval, "interval between neighbor state exchanges in seconds")
+	flag.Parse()
+	if flag.NArg() != 0 || *satelliteCount < 0 || *satelliteCount == math.MaxInt {
+		flag.Usage()
+		os.Exit(2)
 	}
 
-	fmt.Printf("Simulation started: %d satellites, %.0f MB per fragment, %d fragments total.\n", NUM_SATELLITES, FRAGMENT_SIZE_MB, NUM_FRAGMENTS)
-	fmt.Println("Simulating data transmission...")
+	numNodes := 0
+	if *satelliteCount > 0 {
+		numNodes = *satelliteCount + 1
+	}
+	nodes, err := globals.LoadDynamicTopologyFromFile(*topologyFile, numNodes)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
-	startTime := time.Now()
+	result, err := algorithms.Simulate(nodes, config)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 
-	algorithms.RunSimulationExperiment(nodes) // Experiment
-	// algorithms.RunSimulationFlooding(nodes)  // Flooding
-	// algorithms.RunSimulationRLNC(nodes) // RLNC
-	// algorithms.RunSimulationDFedSat(nodes) // DFedSat
-
-	endTime := time.Now()
-	duration := endTime.Sub(startTime).Seconds()
-
-	fmt.Printf("\nTotal Time：%.2f s\n", duration)
+	fmt.Printf("SATDISSEM: %d satellites, %d chunks × %g MB\n", len(nodes)-1, config.ChunkCount, config.ChunkSizeMB)
+	fmt.Printf("Requests: %d, truncation messages: %d, wasted data: %.6f MB\n",
+		result.Requests, result.TruncationMessages, result.WastedMB)
+	if result.MissingChunks > 0 {
+		fmt.Fprintf(os.Stderr, "Dissemination incomplete at %.6f s: %d missing chunk copies\n",
+			result.CompletionTime, result.MissingChunks)
+		os.Exit(1)
+	}
+	fmt.Printf("Dissemination completed in %.6f simulated seconds\n", result.CompletionTime)
 }

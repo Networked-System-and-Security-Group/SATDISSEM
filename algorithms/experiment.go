@@ -1,445 +1,517 @@
 package algorithms
 
 import (
+	"container/heap"
 	"fmt"
-	"os"
-	"sate/globals"
+	"math"
 	"sate/model"
-	"sort"
-	"sync"
-	"sync/atomic"
-	"time"
+	"slices"
 )
+
+// Config describes one SATDISSEM run. Times are in seconds and sizes in decimal MB.
+type Config struct {
+	ChunkCount      int
+	ChunkSizeMB     float64
+	StableThreshold float64
+	StateInterval   float64
+}
+
+func DefaultConfig() Config {
+	return Config{
+		ChunkCount: 500, ChunkSizeMB: 10,
+		StableThreshold: 300, StateInterval: 1,
+	}
+}
+
+type Result struct {
+	CompletionTime     float64
+	MissingChunks      int
+	TruncationMessages int
+	WastedMB           float64
+	Requests           int
+}
+
+type eventKind uint8
 
 const (
-	STABLE_THRESHOLD = 3.0
-
-	INJECTION_ALPHA = 0.40
+	transferFinished eventKind = iota
+	linkClosed
+	linkOpened
+	topologyUpdated
+	messageArrived
+	dispatch
 )
 
-var (
-	simStart       = time.Now()
-	lockFlooding   sync.Mutex
-	lockExperiment sync.Mutex
-	receiverBusyMu sync.Mutex
-	receiverBusy   []int32
-
-	EnableLoadBalancing     = true
-	EnableMissingFrequency  = true
-	EnableConflictAvoidance = true
-)
-
-func resetReceiverBusy(totalNodes int) {
-	receiverBusyMu.Lock()
-	defer receiverBusyMu.Unlock()
-
-	if totalNodes <= 0 {
-		receiverBusy = nil
-		return
-	}
-	if receiverBusy == nil || len(receiverBusy) != totalNodes {
-		receiverBusy = make([]int32, totalNodes)
-		return
-	}
-	for i := range receiverBusy {
-		atomic.StoreInt32(&receiverBusy[i], 0)
-	}
+type event struct {
+	at     float64
+	kind   eventKind
+	order  uint64
+	action func()
 }
 
-func tryAcquireReceiver(receiverID int) bool {
-	if !EnableConflictAvoidance {
-		return true
+type eventQueue []event
+
+func (q eventQueue) Len() int { return len(q) }
+func (q eventQueue) Less(i, j int) bool {
+	a, b := q[i], q[j]
+	if a.at != b.at {
+		return a.at < b.at
 	}
-	if receiverID < 0 || receiverID >= len(receiverBusy) {
-		return true
+	if a.kind != b.kind {
+		return a.kind < b.kind
 	}
-	return atomic.CompareAndSwapInt32(&receiverBusy[receiverID], 0, 1)
+	return a.order < b.order
+}
+func (q eventQueue) Swap(i, j int)   { q[i], q[j] = q[j], q[i] }
+func (q *eventQueue) Push(value any) { *q = append(*q, value.(event)) }
+func (q *eventQueue) Pop() any {
+	last := len(*q) - 1
+	value := (*q)[last]
+	(*q)[last] = event{}
+	*q = (*q)[:last]
+	return value
 }
 
-func releaseReceiver(receiverID int) {
-	if !EnableConflictAvoidance {
-		return
-	}
-	if receiverID < 0 || receiverID >= len(receiverBusy) {
-		return
-	}
-	atomic.StoreInt32(&receiverBusy[receiverID], 0)
+type nodeState struct {
+	node *model.SatelliteNode
+	held bitmap
+
+	neighborIDs []int
+	active      map[int]*direction
+
+	snapshot      bitmap
+	snapshotCount int
+	learned       map[int]observation
+	stateRevision int
+	lastBroadcast float64
+	broadcastDue  bool
+
+	incoming map[int]int // chunks with an accepted header and a transfer in progress
 }
 
-func currentSimulationTime() float64 {
-	return time.Since(simStart).Seconds()
+type observation struct {
+	held  bitmap
+	count int
 }
 
-func computeHoldingRatio(station *model.SatelliteNode, fragment int, allNodes []*model.SatelliteNode) float64 {
-	now := currentSimulationTime()
-	total, have := 0, 0
-	for _, node := range allNodes {
-		if node.ID == station.ID || !station.IsConnected(node.ID, now) {
-			continue
+type contact struct {
+	window model.TimeInterval
+	stable bool
+	ground bool
+	active bool
+	dirs   [2]direction
+}
+
+type direction struct {
+	link     *contact
+	from, to int
+	bw       float64
+	reverse  *direction
+
+	peer        bitmap // last bitmap from the remote endpoint, as observed here
+	peerVersion int
+	delivered   bitmap // chunks sent to completion on this direction
+	rejected    bitmap // repeated chunk for which this link received a truncation
+	published   int
+
+	requestVersion int
+	requests       []int
+
+	busy    *transfer
+	pending bool // awaiting a ground report or an opportunistic request
+	queued  bool
+}
+
+type transfer struct {
+	dir     *direction
+	chunk   int
+	start   float64
+	claimed bool
+}
+
+type simulation struct {
+	config Config
+	states []nodeState
+	events eventQueue
+	order  uint64
+	now    float64
+	result Result
+	sent   []int
+
+	topologyChanged bool
+	groups          [][]int
+}
+
+// Simulate advances through contact, control and data events in simulated time.
+// The supplied holdings are updated only by completed transfers.
+func Simulate(nodes []*model.SatelliteNode, config Config) (Result, error) {
+	if config.ChunkCount <= 0 || !positive(config.ChunkSizeMB) ||
+		!positive(config.StableThreshold) || !positive(config.StateInterval) {
+		return Result{}, fmt.Errorf("chunk count, chunk size, stable threshold and state interval must be positive")
+	}
+	if len(nodes) < 2 {
+		return Result{}, fmt.Errorf("at least one ground station and one satellite are required")
+	}
+
+	s := simulation{
+		config: config, states: make([]nodeState, len(nodes)),
+		sent: make([]int, config.ChunkCount),
+	}
+	for id, node := range nodes {
+		if node == nil || node.ID != id {
+			return Result{}, fmt.Errorf("node index %d must hold node ID %d", id, id)
 		}
-		lockExperiment.Lock()
-		_, ok := node.Fragments[fragment]
-		lockExperiment.Unlock()
-		if ok {
-			have++
+		st := &s.states[id]
+		*st = nodeState{
+			node: node, held: newBitmap(config.ChunkCount),
+			active: make(map[int]*direction), learned: make(map[int]observation),
+			incoming: make(map[int]int), snapshotCount: -1, lastBroadcast: math.Inf(-1),
 		}
-		total++
-	}
-	if total == 0 {
-		return 1.0
-	}
-	return float64(have) / float64(total)
-}
-
-func computeGlobalSeedingScore(fragment int, globalMissingFreq map[int]int, totalNodes int) float64 {
-	missingCount := globalMissingFreq[fragment]
-	if totalNodes == 0 {
-		return 0.0
+		for chunk := range node.Fragments {
+			if chunk < 0 || chunk >= config.ChunkCount {
+				return Result{}, fmt.Errorf("node %d has chunk %d outside the configured workload", id, chunk)
+			}
+			st.held.set(chunk)
+		}
+		if id != 0 {
+			s.result.MissingChunks += config.ChunkCount - len(node.Fragments)
+		}
 	}
 
-	return float64(missingCount) / float64(totalNodes)
-}
-
-func computeGlobalMissingFrequency(nodes []*model.SatelliteNode) map[int]int {
-	missing := make(map[int]int)
+	if err := s.prepareContacts(); err != nil {
+		return Result{}, err
+	}
 	for _, node := range nodes {
-		for i := 0; i < globals.F(); i++ {
-			lockExperiment.Lock()
-			_, ok := node.Fragments[i]
-			lockExperiment.Unlock()
-			if !ok {
-				missing[i]++
-			}
+		if node.Fragments == nil {
+			node.Fragments = make(map[int]struct{})
 		}
 	}
-	return missing
-}
-
-// computeGroupDemand inspects a single group and, for each candidate chunk,
-// returns:
-//   - demand[c]: D(c, G) — the number of satellites in the group missing chunk c;
-//   - absent[c]: whether B_G(c) = 0, i.e. no satellite in the group holds chunk c
-//     (chunk c fully missing from the group, member of A_G).
-func computeGroupDemand(groupID int, candidates []int, nodes []*model.SatelliteNode) (demand map[int]int, absent map[int]bool) {
-	demand = make(map[int]int, len(candidates))
-	present := make(map[int]int, len(candidates))
-
-	for _, node := range nodes {
-		if globals.GroupOf(node.ID) != groupID {
-			continue
-		}
-		lockExperiment.Lock()
-		for _, c := range candidates {
-			if _, ok := node.Fragments[c]; ok {
-				present[c]++
-			} else {
-				demand[c]++
-			}
-		}
-		lockExperiment.Unlock()
+	for chunk := range config.ChunkCount {
+		nodes[0].Fragments[chunk] = struct{}{}
+		s.states[0].held.set(chunk)
 	}
-
-	absent = make(map[int]bool, len(candidates))
-	for _, c := range candidates {
-		absent[c] = present[c] == 0
+	for len(s.events) != 0 && s.result.MissingChunks != 0 {
+		next := heap.Pop(&s.events).(event)
+		s.now = next.at
+		next.action()
 	}
-	return demand, absent
-}
-
-func transmitFromStationMultiple(station, receiver *model.SatelliteNode, fragCounts map[int]int, nodes []*model.SatelliteNode, globalMissingFreq map[int]int) bool {
-	now := currentSimulationTime()
-	if !station.IsConnected(receiver.ID, now) {
-		return false
-	}
-
-	alpha := globals.TransmissionDelays[station.ID][receiver.ID]
-	bw := station.GetBandwidth(receiver.ID)
-	if bw <= 0 {
-		return false
-	}
-
-	for _, iv := range station.DynamicNeighbors[receiver.ID] {
-		if iv.Start <= now && now < iv.End {
-			rem := iv.End - now
-			lockExperiment.Lock()
-			diff := model.FragmentDiff(station.Fragments, receiver.Fragments)
-			lockExperiment.Unlock()
-
-			fragList := make([]int, 0, len(diff))
-			for f := range diff {
-				fragList = append(fragList, f)
-			}
-
-			if EnableLoadBalancing {
-				// Two-phase station scheduling for the visiting satellite's group.
-				//   T_k        = fragCounts[k]  (times the station has globally sent chunk k)
-				//   M_v        = diff/fragList  (chunks the visiting satellite is missing)
-				//   A_{G_v}    = chunks fully absent in the group (B_G(c)=0)
-				//   D(c, G_v)  = number of satellites in the group missing chunk c
-				groupID := globals.GroupOf(receiver.ID)
-				demand, absent := computeGroupDemand(groupID, fragList, nodes)
-
-				// Snapshot T_k for the candidate chunks so the comparator stays lock-free.
-				tk := make(map[int]int, len(fragList))
-				lockExperiment.Lock()
-				for _, f := range fragList {
-					tk[f] = fragCounts[f]
+	if s.result.MissingChunks == 0 {
+		// Any data still in flight at completion is redundant. Count only
+		// the prefix sent by the time the last required chunk arrived.
+		for _, st := range s.states {
+			for _, peer := range st.neighborIDs {
+				if d := st.active[peer]; d != nil && d.busy != nil {
+					s.result.WastedMB += s.sentPrefix(d.busy)
 				}
-				lockExperiment.Unlock()
+			}
+		}
+	}
+	s.result.CompletionTime = s.now
+	return s.result, nil
+}
 
-				sort.Slice(fragList, func(i, j int) bool {
-					fi, fj := fragList[i], fragList[j]
+func positive(n float64) bool {
+	return n > 0 && !math.IsInf(n, 0)
+}
 
-					// Phase 1 before Phase 2: prioritise chunks fully missing in the group.
-					if absent[fi] != absent[fj] {
-						return absent[fi]
+func (s *simulation) prepareContacts() error {
+	for id, st := range s.states {
+		for other := range st.node.DynamicNeighbors {
+			if other < 0 || other >= len(s.states) || id == other {
+				return fmt.Errorf("invalid contact %d-%d", id, other)
+			}
+		}
+	}
+
+	for id, st := range s.states {
+		ids := make([]int, 0, len(st.node.DynamicNeighbors))
+		for other := range st.node.DynamicNeighbors {
+			ids = append(ids, other)
+		}
+		slices.Sort(ids)
+		for _, other := range ids {
+			windows := st.node.DynamicNeighbors[other]
+			peer := s.states[other].node
+			if other < id && len(peer.DynamicNeighbors[id]) > 0 {
+				continue
+			}
+			if len(windows) == 0 {
+				continue
+			}
+			bw := st.node.GetBandwidth(other)
+			if !positive(bw) {
+				bw = peer.GetBandwidth(id)
+			}
+			if !positive(bw) {
+				return fmt.Errorf("contact %d-%d has no positive bandwidth", id, other)
+			}
+			windows = slices.Clone(windows)
+			slices.SortFunc(windows, func(a, b model.TimeInterval) int {
+				switch {
+				case a.Start < b.Start:
+					return -1
+				case a.Start > b.Start:
+					return 1
+				default:
+					return 0
+				}
+			})
+			previousEnd := 0.0
+			for _, window := range windows {
+				if math.IsNaN(window.Start) || window.Start < previousEnd ||
+					!positive(window.End) || window.End <= window.Start {
+					return fmt.Errorf("contact %d-%d has an invalid or overlapping window [%g,%g)", id, other, window.Start, window.End)
+				}
+				previousEnd = window.End
+				ground := id == 0 || other == 0
+				link := &contact{
+					window: window, ground: ground,
+					stable: !ground && window.End-window.Start >= s.config.StableThreshold,
+				}
+				for i, endpoints := range [2][2]int{{id, other}, {other, id}} {
+					link.dirs[i] = direction{
+						link: link, from: endpoints[0], to: endpoints[1], bw: bw,
+						reverse: &link.dirs[1-i], published: -1, requestVersion: -1,
 					}
-
-					if absent[fi] {
-						// Phase 1: c* = argmin_{c in A_{G_v}} T_k.
-						return tk[fi] < tk[fj]
-					}
-
-					// Phase 2: c* = lexmax_{c in M_v} (D(c, G_v), -T_k):
-					// most-needed chunk first, ground-station send history breaks ties.
-					if demand[fi] != demand[fj] {
-						return demand[fi] > demand[fj]
-					}
-					return tk[fi] < tk[fj]
-				})
-			} else {
-				sort.Ints(fragList)
-			}
-
-			for _, frag := range fragList {
-				delay := alpha + globals.FRAGMENT_SIZE_MB/bw
-				if delay > rem {
-					break
 				}
-
-				lockExperiment.Lock()
-				_, alreadyHave := receiver.Fragments[frag]
-				if !alreadyHave {
-					receiver.Fragments[frag] = struct{}{}
-					fragCounts[frag]++
-					lockExperiment.Unlock()
-				} else {
-					lockExperiment.Unlock()
-				}
-
-				fmt.Printf("[%.2fs] Station→%d sending %d\n", currentSimulationTime(), receiver.ID, frag)
-				time.Sleep(time.Duration(delay * float64(time.Second)))
-				rem -= delay
+				s.schedule(window.Start, linkOpened, func() { s.open(link) })
+				s.schedule(window.End, linkClosed, func() { s.close(link) })
 			}
-			break
+			s.states[id].neighborIDs = append(s.states[id].neighborIDs, other)
+			s.states[other].neighborIDs = append(s.states[other].neighborIDs, id)
 		}
 	}
-	return true
+	for i := range s.states {
+		slices.Sort(s.states[i].neighborIDs)
+	}
+	return nil
 }
 
-func transmitSatelliteFragmentsMultiple(sender, receiver *model.SatelliteNode, missingFreq map[int]int) bool {
-	now := currentSimulationTime()
-	if !sender.IsConnected(receiver.ID, now) {
-		return false
+func (s *simulation) schedule(at float64, kind eventKind, action func()) {
+	s.order++
+	heap.Push(&s.events, event{at: at, kind: kind, order: s.order, action: action})
+}
+
+func (s *simulation) open(link *contact) {
+	link.active = true
+	for i := range link.dirs {
+		d := &link.dirs[i]
+		s.states[d.from].active[d.to] = d
 	}
-
-	alpha := globals.TransmissionDelays[sender.ID][receiver.ID]
-	bw := sender.GetBandwidth(receiver.ID)
-	if bw <= 0 {
-		return false
+	if link.stable {
+		s.markTopologyChanged()
 	}
+	if link.ground {
+		d := &link.dirs[0]
+		if d.from != 0 {
+			d = d.reverse
+		}
+		s.queue(d)
+		return
+	}
+	for i := range link.dirs {
+		d := &link.dirs[i]
+		s.schedule(s.now, messageArrived, func() { s.publish(d) })
+	}
+}
 
-	for _, iv := range sender.DynamicNeighbors[receiver.ID] {
-		if iv.Start <= now && now < iv.End {
-			rem := iv.End - now
-			isStable := iv.End-iv.Start >= STABLE_THRESHOLD
-
-			lockExperiment.Lock()
-			diff := model.FragmentDiff(sender.Fragments, receiver.Fragments)
-			lockExperiment.Unlock()
-
-			fragList := make([]int, 0, len(diff))
-			for f := range diff {
-				fragList = append(fragList, f)
-			}
-
-			if EnableMissingFrequency {
-				sort.Slice(fragList, func(i, j int) bool {
-					return missingFreq[fragList[i]] > missingFreq[fragList[j]]
-				})
-			} else {
-				sort.Ints(fragList)
-			}
-
-			for _, frag := range fragList {
-				delay := alpha + globals.FRAGMENT_SIZE_MB/bw
-				if delay > rem {
-					break
-				}
-
-				lockExperiment.Lock()
-				_, alreadyHave := receiver.Fragments[frag]
-				if !alreadyHave {
-					receiver.Fragments[frag] = struct{}{}
-					lockExperiment.Unlock()
-				} else {
-					lockExperiment.Unlock()
-					continue
-				}
-
-				time.Sleep(time.Duration(delay * float64(time.Second)))
-				fmt.Printf("[%.2fs] %d→%d stable:%t sending %d (missing:%d)\n",
-					currentSimulationTime(), sender.ID, receiver.ID, isStable, frag, missingFreq[frag])
-				rem -= delay
-			}
-			break
+func (s *simulation) close(link *contact) {
+	link.active = false
+	for i := range link.dirs {
+		d := &link.dirs[i]
+		delete(s.states[d.from].active, d.to)
+		if d.busy != nil {
+			s.release(d.busy)
+		}
+		if !link.ground {
+			s.queueIncomingRequests(d.from)
 		}
 	}
-	return true
+	if link.stable {
+		s.markTopologyChanged()
+	}
 }
 
-var (
-	cachedMissingFreq     map[int]int
-	cachedMissingFreqLock sync.RWMutex
-	lastMissingFreqUpdate time.Time
-)
-
-func getCachedMissingFreq(nodes []*model.SatelliteNode) map[int]int {
-	cachedMissingFreqLock.RLock()
-	if cachedMissingFreq != nil && time.Since(lastMissingFreqUpdate) < 100*time.Millisecond {
-		result := cachedMissingFreq
-		cachedMissingFreqLock.RUnlock()
-		return result
+func (s *simulation) queue(d *direction) {
+	if d == nil || !d.link.active || d.queued || d.busy != nil || d.pending {
+		return
 	}
-	cachedMissingFreqLock.RUnlock()
-
-	cachedMissingFreqLock.Lock()
-	defer cachedMissingFreqLock.Unlock()
-
-	if cachedMissingFreq != nil && time.Since(lastMissingFreqUpdate) < 100*time.Millisecond {
-		return cachedMissingFreq
-	}
-
-	cachedMissingFreq = computeGlobalMissingFrequency(nodes)
-	lastMissingFreqUpdate = time.Now()
-	return cachedMissingFreq
+	d.queued = true
+	s.schedule(s.now, dispatch, func() {
+		d.queued = false
+		if !d.link.active || d.busy != nil || d.pending || s.now >= d.link.window.End {
+			return
+		}
+		switch {
+		case d.link.ground:
+			s.reportToGround(d)
+		case d.link.stable:
+			s.push(d)
+		default:
+			s.request(d)
+		}
+	})
 }
 
-func experimentNodeThread(node *model.SatelliteNode, nodes []*model.SatelliteNode, fragCounts map[int]int, wg *sync.WaitGroup) {
-	defer wg.Done()
+func (s *simulation) push(d *direction) {
+	if d.peer == nil {
+		return
+	}
+	for chunk := range chunksMissingAt(s.config.ChunkCount, s.states[d.from].held, d.peer, d.delivered, d.rejected) {
+		s.startTransfer(d, chunk)
+		return
+	}
+}
 
+func (s *simulation) request(d *direction) {
+	source := d.reverse
+	if source.peer == nil {
+		return
+	}
+	receiver := &s.states[d.to]
 	for {
-		now := currentSimulationTime()
-		lockExperiment.Lock()
-		allDone := true
-		for _, n := range nodes {
-			if len(n.Fragments) < globals.F() {
-				allDone = false
-				break
+		if len(d.requests) == 0 {
+			if d.requestVersion == source.peerVersion {
+				return
+			}
+			candidates := pushCandidates(s.config.ChunkCount, source.peer, receiver.held)
+			if len(candidates) > 1 {
+				neighbors := make([]bitmap, 0, len(receiver.active))
+				for _, id := range receiver.neighborIDs {
+					if link := receiver.active[id]; id != 0 && link != nil {
+						if link.peer == nil {
+							return // wait for LCG state when candidates need ranking
+						}
+						neighbors = append(neighbors, link.peer)
+					}
+				}
+				rankByScarcity(candidates, s.config.ChunkCount, neighbors)
+			}
+			d.requests = candidates
+			d.requestVersion = source.peerVersion
+			if len(d.requests) == 0 {
+				return
 			}
 		}
-		lockExperiment.Unlock()
-		if allDone {
-			break
+		chunk := d.requests[0]
+		if receiver.held.has(chunk) || known(d.rejected, chunk) {
+			d.requests = d.requests[1:]
+			continue
 		}
 
-		missingFreq := getCachedMissingFreq(nodes)
+		arrival := s.now + d.link.window.PropagationDelay(s.now, false)
+		if !s.fits(d, arrival) {
+			// All chunks have the same size. Recheck this one if the link
+			// stays open and new state arrives when the distance has changed.
+			return
+		}
+		d.requests = d.requests[1:]
+		s.result.Requests++
+		d.pending = true
+		s.schedule(arrival, messageArrived, func() {
+			d.pending = false
+			s.startTransfer(d, chunk)
+		})
+		return
+	}
+}
 
-		var localWg sync.WaitGroup
-		for id := range node.DynamicNeighbors {
-			if id == node.ID {
-				continue
-			}
-			neighbor := nodes[id]
-			if !node.IsConnected(neighbor.ID, now) {
-				continue
-			}
+func known(bits bitmap, chunk int) bool {
+	return bits != nil && bits.has(chunk)
+}
 
-			localWg.Add(1)
-			go func(nei *model.SatelliteNode) {
-				defer func() {
-					localWg.Done()
-				}()
+func (s *simulation) fits(d *direction, start float64) bool {
+	return d.link.active && start < d.link.window.End &&
+		s.finishTime(d, start) <= d.link.window.End+1e-9
+}
 
-				if !tryAcquireReceiver(nei.ID) {
+func (s *simulation) finishTime(d *direction, start float64) float64 {
+	return start + d.link.window.PropagationDelay(start, d.link.ground) + s.config.ChunkSizeMB/d.bw
+}
+
+func (s *simulation) startTransfer(d *direction, chunk int) {
+	if !s.fits(d, s.now) {
+		return
+	}
+	if d.link.ground {
+		s.sent[chunk]++
+	}
+	tx := &transfer{dir: d, chunk: chunk, start: s.now}
+	d.busy = tx
+	delay := d.link.window.PropagationDelay(s.now, d.link.ground)
+	s.schedule(s.now+delay, messageArrived, func() { s.receiveHeader(tx) })
+	finish := min(s.finishTime(d, s.now), d.link.window.End)
+	s.schedule(finish, transferFinished, func() { s.deliver(tx) })
+}
+
+func (s *simulation) receiveHeader(tx *transfer) {
+	d := tx.dir
+	if d.busy != tx {
+		return
+	}
+	rx := &s.states[d.to]
+	if !d.link.ground && (rx.held.has(tx.chunk) || rx.incoming[tx.chunk] != 0) {
+		s.result.TruncationMessages++
+		arrival := s.now + d.link.window.PropagationDelay(s.now, false)
+		if arrival <= d.link.window.End {
+			s.schedule(arrival, messageArrived, func() {
+				if d.busy != tx {
 					return
 				}
-				defer releaseReceiver(nei.ID)
-
-				if node.ID == 0 {
-					transmitFromStationMultiple(node, nei, fragCounts, nodes, missingFreq)
-				} else {
-					transmitSatelliteFragmentsMultiple(node, nei, missingFreq)
+				s.result.WastedMB += s.sentPrefix(tx)
+				if d.rejected == nil {
+					d.rejected = newBitmap(s.config.ChunkCount)
 				}
-			}(neighbor)
+				d.rejected.set(tx.chunk)
+				s.release(tx)
+				s.queue(d)
+			})
 		}
-		localWg.Wait()
-		time.Sleep(10 * time.Millisecond)
+		return
 	}
+	rx.incoming[tx.chunk]++
+	tx.claimed = true
 }
 
-func RunSimulationExperiment(nodes []*model.SatelliteNode) {
-	simStart = time.Now()
-	resetReceiverBusy(len(nodes))
+func (s *simulation) sentPrefix(tx *transfer) float64 {
+	return min(s.config.ChunkSizeMB, (s.now-tx.start)*tx.dir.bw)
+}
 
-	cachedMissingFreqLock.Lock()
-	cachedMissingFreq = nil
-	lastMissingFreqUpdate = time.Time{}
-	cachedMissingFreqLock.Unlock()
-
-	fragCounts := make(map[int]int)
-	for i := 0; i < globals.F(); i++ {
-		fragCounts[i] = 0
+func (s *simulation) release(tx *transfer) {
+	d := tx.dir
+	if tx.claimed {
+		incoming := s.states[d.to].incoming
+		if incoming[tx.chunk] == 1 {
+			delete(incoming, tx.chunk)
+		} else {
+			incoming[tx.chunk]--
+		}
 	}
-	nodes[0].Fragments = make(map[int]struct{})
-	for i := 0; i < globals.F(); i++ {
-		nodes[0].Fragments[i] = struct{}{}
+	d.busy = nil
+}
+
+func (s *simulation) deliver(tx *transfer) {
+	d := tx.dir
+	if d.busy != tx {
+		return
 	}
-
-	// Output algorithm parameters
-	totalNodes := len(nodes) - 1
-	fmt.Printf("\n🔬 Experiment group algorithm parameters:\n")
-	fmt.Printf("  - Number of nodes: %d\n", totalNodes)
-	fmt.Printf("  - Group size: %d satellites/group (%d groups)\n", globals.GROUP_SIZE, (totalNodes+globals.GROUP_SIZE-1)/globals.GROUP_SIZE)
-	fmt.Printf("  - Station scheduling: two-phase (Phase 1: fill group-absent chunks by min send history T_k; Phase 2: repair by max group demand D, T_k tie-break)\n")
-
-	var wg sync.WaitGroup
-	for _, node := range nodes {
-		wg.Add(1)
-		go experimentNodeThread(node, nodes, fragCounts, &wg)
-	}
-	wg.Wait()
-
-	fmt.Printf("\nExperiment group completed, total time: %.2f seconds\n", currentSimulationTime())
-
-	finalMissing := computeGlobalMissingFrequency(nodes)
-	totalMissingCount := 0
-	for _, count := range finalMissing {
-		totalMissingCount += count
-	}
-	if totalMissingCount == 0 {
-		fmt.Println("Final Validation Passed: All fragments are fully distributed (Total Missing: 0).")
+	s.release(tx)
+	rx := &s.states[d.to]
+	if rx.held.has(tx.chunk) {
+		s.result.WastedMB += s.config.ChunkSizeMB
 	} else {
-		fmt.Printf("Final Validation Failed: Total Missing Fragments: %d\n", totalMissingCount)
+		rx.held.set(tx.chunk)
+		rx.node.Fragments[tx.chunk] = struct{}{}
+		rx.stateRevision++
+		s.result.MissingChunks--
+		s.queueBroadcast(d.to)
+		s.queueAfterReceiving(d.to)
 	}
-
-	file, err := os.OpenFile(
-		"output.log",
-		os.O_CREATE|os.O_WRONLY|os.O_APPEND,
-		0644,
-	)
-	if err != nil {
-		panic(err)
+	if !d.link.ground {
+		if d.delivered == nil {
+			d.delivered = newBitmap(s.config.ChunkCount)
+		}
+		d.delivered.set(tx.chunk)
 	}
-	defer file.Close()
-
-	fmt.Fprintf(
-		file,
-		"Experiment sate_num=%d , F=%d ,F_Size=%.2fMB ,ALPHA=%.2f, time:%.2f seconds\n",
-		len(nodes)-1,
-		globals.F(),
-		globals.FRAGMENT_SIZE_MB,
-		INJECTION_ALPHA,
-		currentSimulationTime(),
-	)
+	s.queue(d)
 }

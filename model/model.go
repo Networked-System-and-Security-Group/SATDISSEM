@@ -2,9 +2,41 @@ package model
 
 import "sort"
 
+type RangeSample struct {
+	Time       float64 // Seconds from the start of the contact schedule.
+	DistanceKM float64
+}
+
 type TimeInterval struct {
-	Start float64
-	End   float64
+	Start        float64
+	End          float64
+	RangeSamples []RangeSample // Ordered by time.
+}
+
+func (iv TimeInterval) PropagationDelay(at float64, ground bool) float64 {
+	const lightSpeedKMPerSecond = 299792.458
+	if len(iv.RangeSamples) == 0 {
+		if ground {
+			return 0.01
+		}
+		return 0.002
+	}
+
+	samples := iv.RangeSamples
+	right := sort.Search(len(samples), func(i int) bool {
+		return samples[i].Time >= at
+	})
+	if right == 0 {
+		return samples[0].DistanceKM / lightSpeedKMPerSecond
+	}
+	if right == len(samples) {
+		return samples[len(samples)-1].DistanceKM / lightSpeedKMPerSecond
+	}
+
+	before, after := samples[right-1], samples[right]
+	fraction := (at - before.Time) / (after.Time - before.Time)
+	distance := before.DistanceKM + fraction*(after.DistanceKM-before.DistanceKM)
+	return distance / lightSpeedKMPerSecond
 }
 
 type SatelliteNode struct {
@@ -12,7 +44,6 @@ type SatelliteNode struct {
 	Fragments        map[int]struct{}
 	DynamicNeighbors map[int][]TimeInterval
 	Bandwidths       map[int]float64
-	//Receiving        map[int]bool
 }
 
 func NewSatelliteNode(id int) *SatelliteNode {
